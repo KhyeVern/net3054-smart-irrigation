@@ -1,0 +1,6 @@
+user arduino_node1
+topic write campus/irrigation/node1/telemetry
+topic read campus/irrigation/node1/cmd
+
+user pi_logger
+topic read campus/irrigation/node1/telemetry
