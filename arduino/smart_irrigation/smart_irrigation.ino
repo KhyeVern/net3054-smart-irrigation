@@ -1,222 +1,182 @@
-#include <Wire.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
+// Arduino UNO: original irrigation logic and serial telemetry.
+// Cytron ESP8266 RX/TX selector: Arduino RX D10, Arduino TX D11.
 #include <DHT.h>
-#include <WiFi101.h>
-#include <PubSubClient.h>
-#include "secrets.h"
+#include <SoftwareSerial.h>
+#include <Wire.h>
+#include <U8x8lib.h>
+#include <string.h>
 
-// -------- Pin Definitions --------
-#define SOIL_PIN           A0
-#define DHT_PIN            2
-#define DHT_TYPE           DHT22   // Change to DHT11 if using the blue Keyestudio DHT11
-#define RELAY_PIN          6       // Channel 1, Active-LOW (LOW = ON, HIGH = OFF)
+constexpr uint8_t SOIL_PIN = A0;
+constexpr uint8_t DHT_PIN = 2;
+constexpr uint8_t DHT_TYPE = DHT11;
+constexpr uint8_t VALVE_PIN = 7;
+// Set to false for active-low relay modules (IN triggered by LOW); true for active-high.
+constexpr bool RELAY_ACTIVE_HIGH = false;
+// Calibrated from ~77% dry-air reading; replace with your measured dry/wet ADC averages.
+constexpr int SOIL_DRY_RAW = 466;
+constexpr int SOIL_WET_RAW = 360;
+constexpr float MOISTURE_ON_PCT = 35.0f;
+constexpr float MOISTURE_OFF_PCT = 40.0f;
+constexpr unsigned long PUBLISH_INTERVAL_MS = 5000UL;
+constexpr int SOIL_SAMPLES = 10;
 
-// -------- Calibration & Thresholds --------
-#define AIR_VALUE          620     // Raw ADC reading in dry air (0%)
-#define WATER_VALUE        280     // Raw ADC reading in water/wet cloth (100%)
-#define MOISTURE_THRESHOLD 35.0
-
-// -------- Timing Constants (ms) --------
-const unsigned long SAMPLE_INTERVAL = 5000UL;   // 5 s sampling interval
-const unsigned long VALVE_PULSE     = 3000UL;   // 3 s valve ON pulse
-const unsigned long VALVE_COOLDOWN  = 30000UL;  // 30 s soak cooldown
-
-// -------- OLED Setup (0.96" I2C at 0x3C) --------
-#define SCREEN_WIDTH  128
-#define SCREEN_HEIGHT 64
-#define OLED_ADDR     0x3C
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
-bool oledOK = false;
-
-// -------- Sensors & Networking --------
 DHT dht(DHT_PIN, DHT_TYPE);
-WiFiSSLClient wifiClient;
-PubSubClient mqttClient(wifiClient);
+SoftwareSerial espSerial(10, 11); // Arduino RX, TX
+// Low-RAM OLED driver for 128x64 SSD1306 (0x3C) to avoid Uno SRAM overflow.
+U8X8_SSD1306_128X64_NONAME_HW_I2C oled(U8X8_PIN_NONE);
 
-// -------- Store-and-Forward Ring Buffer --------
-struct Reading {
-  float soil_pct;
-  float temp_c;
-  float hum_pct;
-  int valve_state;
-  unsigned long seq;
-  unsigned long pub_ms;
-};
+static unsigned long lastPublishMs = 0;
+static unsigned long seqCounter = 0;
+static int valveState = 0;
+static bool manualOverride = false;
+static bool oledReady = false;
 
-// 60 entries = 5 minutes at 5 s interval (sized safely for Uno SRAM)
-const size_t BUF_SIZE = 60;
-Reading ringBuf[BUF_SIZE];
-size_t bufHead  = 0;
-size_t bufTail  = 0;
-size_t bufCount = 0;
+static void drawOledStats(float soilPct, float tempC, float humPct) {
+  if (!oledReady) return;
+  char soilBuf[8], tempBuf[8], humBuf[8], line[20];
 
-// -------- State Tracking --------
-unsigned long lastSample        = 0;
-unsigned long valveStart        = 0;
-unsigned long lastValveCycleTime = 0;
-bool isValveActive              = false;
-unsigned long seqCounter        = 0;
+  dtostrf(soilPct, 5, 1, soilBuf);
+  dtostrf(tempC,   5, 1, tempBuf);
+  dtostrf(humPct,  5, 1, humBuf);
 
-void pushBuffer(const Reading &r) {
-  ringBuf[bufHead] = r;
-  bufHead = (bufHead + 1) % BUF_SIZE;
-  if (bufCount == BUF_SIZE) {
-    bufTail = (bufTail + 1) % BUF_SIZE; // Overwrite oldest when full
+  snprintf(line, sizeof(line), "Soil:%s%%", soilBuf);
+  oled.drawString(0, 0, line);
+
+  snprintf(line, sizeof(line), "Temp:%sC", tempBuf);
+  oled.drawString(0, 2, line);
+
+  snprintf(line, sizeof(line), "Hum :%s%%", humBuf);
+  oled.drawString(0, 4, line);
+
+  snprintf(line, sizeof(line), "V:%s %s #%lu",
+    valveState ? "ON " : "OFF",
+    manualOverride ? "MAN" : "AUT",
+    seqCounter);
+  oled.drawString(0, 6, line);
+}
+
+static void setValve(int state) {
+  valveState = state ? 1 : 0;
+  if (RELAY_ACTIVE_HIGH) {
+    digitalWrite(VALVE_PIN, valveState ? HIGH : LOW);
   } else {
-    bufCount++;
+    digitalWrite(VALVE_PIN, valveState ? LOW : HIGH);
   }
 }
 
-bool popBuffer(Reading &r) {
-  if (bufCount == 0) return false;
-  r = ringBuf[bufTail];
-  bufTail = (bufTail + 1) % BUF_SIZE;
-  bufCount--;
-  return true;
+static void handleCommand(const char* s) {
+  bool accepted = true;
+  if (!strcmp(s, "CMD:ON") || !strcmp(s, "CMD:1")) {
+    manualOverride = true;
+    setValve(1);
+    Serial.println(F("# Manual ON"));
+  } else if (!strcmp(s, "CMD:OFF") || !strcmp(s, "CMD:0")) {
+    manualOverride = true;
+    setValve(0);
+    Serial.println(F("# Manual OFF"));
+  } else if (!strcmp(s, "CMD:AUTO")) {
+    manualOverride = false;
+    Serial.println(F("# Automatic mode"));
+  } else {
+    accepted = false;
+  }
+  // Confirm the relay command reached the UNO, not just the MQTT gateway.
+  if (accepted) {
+    espSerial.print(F("ACK:"));
+    espSerial.println(s + 4);
+  }
 }
 
-bool publishReading(const Reading &r) {
-  char payload[220];
-  snprintf(
-    payload, sizeof(payload),
-    "{\"node_id\":\"arduino_node1\",\"seq\":%lu,\"pub_ms\":%lu,\"soil_pct\":%.1f,\"temp_c\":%.1f,\"humidity_pct\":%.1f,\"valve_state\":%d}",
-    r.seq, r.pub_ms, r.soil_pct, r.temp_c, r.hum_pct, r.valve_state
-  );
-  return mqttClient.publish("campus/irrigation/node1/telemetry", payload, true);
-}
-
-void ensureConnections() {
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.print(F("[WiFi] Connecting to "));
-    Serial.println(WIFI_SSID);
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
-    unsigned long start = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start < 8000UL) {
-      delay(500);
+// Ignore ESP diagnostic messages. Accept only complete command lines.
+static void readCommands() {
+  static char cmd[24];
+  static uint8_t n = 0;
+  static bool discard = false;
+  while (espSerial.available()) {
+    char c = (char)espSerial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      if (!discard && n) {
+        cmd[n] = '\0';
+        handleCommand(cmd);
+      }
+      n = 0;
+      discard = false;
+    } else if (!discard) {
+      if (n < sizeof(cmd) - 1) cmd[n++] = c;
+      else discard = true;
     }
   }
-  if (WiFi.status() == WL_CONNECTED && !mqttClient.connected()) {
-    mqttClient.setServer(MQTT_HOST, MQTT_PORT);
-    mqttClient.setBufferSize(256);
-    if (mqttClient.connect("arduino_node1", MQTT_USER, MQTT_PASS)) {
-      Serial.println(F("[MQTT] Connected over TLS (port 8883)"));
-      mqttClient.subscribe("campus/irrigation/node1/cmd");
-    } else {
-      Serial.print(F("[MQTT] Connect failed, rc="));
-      Serial.println(mqttClient.state());
-    }
+}
+
+static float readSoilPct() {
+  long sum = 0;
+  for (int i = 0; i < SOIL_SAMPLES; ++i) {
+    sum += analogRead(SOIL_PIN);
+    readCommands();
+    delay(10);
   }
+  const float mean = (float)sum / SOIL_SAMPLES;
+  float pct = (SOIL_DRY_RAW - mean) * 100.0f / (SOIL_DRY_RAW - SOIL_WET_RAW);
+  if (pct < 0.0f) pct = 0.0f;
+  if (pct > 100.0f) pct = 100.0f;
+  return pct;
 }
 
 void setup() {
-  Serial.begin(9600);
-  Wire.begin();
-
-  // Active-LOW relay: drive HIGH before pinMode to keep valve OFF at boot
-  digitalWrite(RELAY_PIN, HIGH);
-  pinMode(RELAY_PIN, OUTPUT);
-
+  Serial.begin(115200); // USB Serial Monitor
+  espSerial.begin(9600); // Shield serial link
+  // Set the OFF level before making the relay pin an output.
+  digitalWrite(VALVE_PIN, RELAY_ACTIVE_HIGH ? LOW : HIGH);
+  pinMode(VALVE_PIN, OUTPUT);
+  setValve(0);
   dht.begin();
 
-  if (display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
-    oledOK = true;
-    display.clearDisplay();
-    display.setTextSize(1);
-    display.setTextColor(SSD1306_WHITE);
-    display.setCursor(0, 0);
-    display.println(F("NET3054 Smart Irrig."));
-    display.println(F("Booting..."));
-    display.display();
-  } else {
-    Serial.println(F("[WARN] OLED not found at 0x3C"));
+  oledReady = oled.begin();
+  if (oledReady) {
+    oled.setFont(u8x8_font_chroma48medium8_r);
+    oled.clear();
+    oled.drawString(0, 0, "NODE1 BOOTING...");
   }
+
+  Serial.println(F("# SMART IRRIGATION NODE 1 - UNO"));
+  Serial.println(F("# Soil A0, DHT22 D2, relay D7, ESP D10/D11"));
 }
 
 void loop() {
-  unsigned long currentMillis = millis();
+  readCommands();
+  unsigned long now = millis();
+  if (now - lastPublishMs < PUBLISH_INTERVAL_MS) return;
+  lastPublishMs = now;
 
-  ensureConnections();
-  mqttClient.loop();
+  const float soilPct = readSoilPct();
+  float humPct = dht.readHumidity();
+  float tempC = dht.readTemperature();
+  if (isnan(humPct)) humPct = -1.0f;
+  if (isnan(tempC)) tempC = -1.0f;
+  readCommands();
 
-  // 1. Stop relay after 3-second pulse
-  if (isValveActive && (currentMillis - valveStart >= VALVE_PULSE)) {
-    digitalWrite(RELAY_PIN, HIGH); // Active-LOW relay OFF
-    isValveActive = false;
-    lastValveCycleTime = currentMillis;
-    Serial.println(F("[VALVE] OFF (3s pulse done, 30s cooldown started)"));
+  // Preserve original automatic hysteresis and manual override behaviour.
+  if (!manualOverride) {
+    if (soilPct < MOISTURE_ON_PCT) setValve(1);
+    else if (soilPct >= MOISTURE_OFF_PCT) setValve(0);
   }
 
-  // 2. Sample sensors every 5 seconds
-  if (currentMillis - lastSample >= SAMPLE_INTERVAL) {
-    lastSample = currentMillis;
+  drawOledStats(soilPct, tempC, humPct);
 
-    // Average 10 analog soil readings
-    long soilSum = 0;
-    for (int i = 0; i < 10; i++) {
-      soilSum += analogRead(SOIL_PIN);
-      delay(2);
-    }
-    int soilRaw = soilSum / 10;
-    float soilPct = constrain(map(soilRaw, AIR_VALUE, WATER_VALUE, 0, 100), 0.0, 100.0);
+  char soilStr[16], tempStr[16], humStr[16];
+  dtostrf(soilPct, 1, 2, soilStr);
+  dtostrf(tempC, 1, 2, tempStr);
+  dtostrf(humPct, 1, 2, humStr);
+  char json[192];
+  int len = snprintf(json, sizeof(json),
+    "{\"node_id\":\"arduino_node1\",\"seq\":%lu,\"pub_ms\":%lu,\"soil_pct\":%s,\"temp_c\":%s,\"humidity_pct\":%s,\"valve_state\":%d}",
+    ++seqCounter, now, soilStr, tempStr, humStr, valveState);
 
-    float tempC  = dht.readTemperature(false); // false = Celsius
-    float humPct = dht.readHumidity();
-
-    // 3. Autonomous closed-loop actuation
-    bool cooldownDone = (lastValveCycleTime == 0) || (currentMillis - lastValveCycleTime >= VALVE_COOLDOWN);
-    if (!isValveActive && (soilPct < MOISTURE_THRESHOLD) && cooldownDone) {
-      digitalWrite(RELAY_PIN, LOW); // Active-LOW relay ON
-      isValveActive = true;
-      valveStart = currentMillis;
-      Serial.println(F("[VALVE] ON (3s pulse)"));
-    }
-
-    Reading r;
-    r.soil_pct    = soilPct;
-    r.temp_c      = isnan(tempC)  ? -1.0f : tempC;
-    r.hum_pct     = isnan(humPct) ? -1.0f : humPct;
-    r.valve_state = isValveActive ? 1 : 0;
-    r.seq         = ++seqCounter;
-    r.pub_ms      = currentMillis;
-
-    // 4. Publish live or buffer offline
-    if (mqttClient.connected()) {
-      Reading queued;
-      while (popBuffer(queued)) {
-        if (!publishReading(queued)) {
-          pushBuffer(queued);
-          break;
-        }
-      }
-      if (!publishReading(r)) {
-        pushBuffer(r);
-      }
-    } else {
-      pushBuffer(r);
-    }
-
-    // 5. Serial Monitor log
-    Serial.print(F("SEQ="));   Serial.print(r.seq);
-    Serial.print(F(" RAW="));  Serial.print(soilRaw);
-    Serial.print(F(" SOIL=")); Serial.print(r.soil_pct, 1); Serial.print(F("%"));
-    Serial.print(F(" T="));    Serial.print(r.temp_c, 1);   Serial.print(F("C"));
-    Serial.print(F(" H="));    Serial.print(r.hum_pct, 1);  Serial.print(F("%"));
-    Serial.print(F(" VALVE="));Serial.print(r.valve_state);
-    Serial.print(F(" BUF="));  Serial.println(bufCount);
-
-    // 6. Local OLED update
-    if (oledOK) {
-      display.clearDisplay();
-      display.setCursor(0, 0);
-      display.setTextSize(1);
-      display.println(F("SMART IRRIGATION"));
-      display.println(F("----------------"));
-      display.print(F("Soil : ")); display.print(r.soil_pct, 0); display.println(F("%"));
-      display.print(F("Temp : ")); display.print(r.temp_c, 1);   display.println(F(" C"));
-      display.print(F("Hum  : ")); display.print(r.hum_pct, 1);  display.println(F("%"));
-      display.print(F("Valve: ")); display.println(r.valve_state ? F("ON") : F("OFF"));
-      display.display();
-    }
+  if (len > 0 && len < (int)sizeof(json)) {
+    Serial.println(json);
+    espSerial.println(json);
+  } else {
+    Serial.println(F("# Telemetry too long"));
   }
 }
